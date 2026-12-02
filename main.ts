@@ -7,26 +7,28 @@ import {
   type SellInput,
 } from './vendor/makefun-bars.ts';
 
-// Strategy parameters: Multi-timeframe EMA trend + Kaufman Efficiency Ratio regime filter
-const EMA_FAST = 15;
-const EMA_MED = 45;
+// Dual-sleeve strategy:
+// 1. Trend-guarded core allocation (up to 30% per asset in uptrends, 0% in downtrends)
+// 2. Small tactical mean-reversion sleeve (4% slices) to harvest DEX pool oscillations
+//    with minimal fee drag while staying well above the 20-trade race guardrail.
+const EMA_FAST = 30;
 const EMA_SLOW = 120;
-const ER_WINDOW = 30;
-const ATR_WINDOW = 30;
+const STD_WINDOW = 45;
 
-const MIN_ER = 0.28;
-const MIN_ATR_BPS = 1.5;
-const MAX_ATR_BPS = 150.0;
+const CORE_BASE_BPS = 2000n;
+const CORE_BULL_BPS = 3200n;
+const BEAR_EXIT_BPS = -60;
+const HARD_STOP_BPS = -220;
 
-const STOP_LOSS_BPS = 180;
-const TRAIL_ACTIVATE_BPS = 70;
-const TRAIL_DIST_BPS = 75;
-const TAKE_PROFIT_BPS = 400;
+const TACTICAL_SLICE_BPS = 400n;
+const TACTICAL_ENTRY_Z = -1.1;
+const TACTICAL_MIN_DISC_BPS = 15;
+const TACTICAL_EXIT_PREM_BPS = 35;
 
-const COOLDOWN_BARS = 6;
-const TARGET_WEIGHT_BPS = 2400n;
+const COOLDOWN_BARS = 5;
 const MAX_SLIPPAGE_BPS = 100;
 const MAX_IMPACT_BPS = 30n;
+const MAX_WEIGHT_SAFETY_BPS = 4500n;
 
 interface EmaState {
   span: number;
@@ -37,18 +39,11 @@ interface EmaState {
 
 interface SymbolTracker {
   fast: EmaState;
-  med: EmaState;
   slow: EmaState;
-  prevFast: number | null;
   prevClose: number | null;
-  closes: number[];
-  atr: number | null;
-  atrWarmSum: number;
-  atrWarmCount: number;
+  diffs: number[];
   cooldown: number;
   entryPrice: number | null;
-  peakPrice: number | null;
-  pendingSell: boolean;
 }
 
 const trackers = new Map<string, SymbolTracker>();
@@ -76,72 +71,42 @@ function getTracker(symbol: string): SymbolTracker {
   if (t === undefined) {
     t = {
       fast: makeEma(EMA_FAST),
-      med: makeEma(EMA_MED),
       slow: makeEma(EMA_SLOW),
-      prevFast: null,
       prevClose: null,
-      closes: [],
-      atr: null,
-      atrWarmSum: 0,
-      atrWarmCount: 0,
+      diffs: [],
       cooldown: 0,
       entryPrice: null,
-      peakPrice: null,
-      pendingSell: false,
     };
     trackers.set(symbol, t);
   }
   return t;
 }
 
-function absVal(x: number): number {
-  return x < 0 ? -x : x;
-}
-
-function computeEfficiencyRatio(closes: number[]): number | null {
-  if (closes.length <= ER_WINDOW) return null;
-  const start = closes.length - 1 - ER_WINDOW;
-  const netMove = absVal(closes[closes.length - 1]! - closes[start]!);
-  let pathLen = 0;
-  for (let i = start + 1; i < closes.length; i++) {
-    pathLen += absVal(closes[i]! - closes[i - 1]!);
+function computeStd(diffs: number[]): number {
+  if (diffs.length < 2) return 0;
+  let sum = 0;
+  for (let i = 0; i < diffs.length; i++) sum += diffs[i]!;
+  const mean = sum / diffs.length;
+  let sq = 0;
+  for (let i = 0; i < diffs.length; i++) {
+    const d = diffs[i]! - mean;
+    sq += d * d;
   }
-  if (pathLen === 0) return 0;
-  return netMove / pathLen;
+  return Math.sqrt(sq / diffs.length);
 }
 
 function updateTracker(bar: Bar): void {
   const t = getTracker(bar.symbol);
-  const h = Number(bar.h);
-  const l = Number(bar.l);
   const c = Number(bar.c);
 
-  t.prevFast = t.fast.value;
   updateEma(t.fast, c);
-  updateEma(t.med, c);
   updateEma(t.slow, c);
 
-  let tr = h - l;
-  if (t.prevClose !== null) {
-    const hc = absVal(h - t.prevClose);
-    const lc = absVal(l - t.prevClose);
-    if (hc > tr) tr = hc;
-    if (lc > tr) tr = lc;
-  }
-  if (t.atr !== null) {
-    t.atr = (t.atr * (ATR_WINDOW - 1) + tr) / ATR_WINDOW;
-  } else {
-    t.atrWarmSum += tr;
-    t.atrWarmCount += 1;
-    if (t.atrWarmCount === ATR_WINDOW) {
-      t.atr = t.atrWarmSum / ATR_WINDOW;
+  if (t.fast.value !== null) {
+    t.diffs.push(c - t.fast.value);
+    if (t.diffs.length > STD_WINDOW) {
+      t.diffs.shift();
     }
-  }
-
-  t.prevClose = c;
-  t.closes.push(c);
-  if (t.closes.length > ER_WINDOW + 1) {
-    t.closes.shift();
   }
 
   if (t.cooldown > 0) {
@@ -149,50 +114,19 @@ function updateTracker(bar: Bar): void {
   }
 }
 
-function shouldExit(t: SymbolTracker, close: number): boolean {
-  if (t.entryPrice !== null) {
-    if (t.peakPrice === null || close > t.peakPrice) {
-      t.peakPrice = close;
-    }
-    const returnBps = ((close - t.entryPrice) / t.entryPrice) * 10000;
-    if (returnBps <= -STOP_LOSS_BPS) return true;
-    if (returnBps >= TAKE_PROFIT_BPS) return true;
-
-    const peakReturnBps = ((t.peakPrice - t.entryPrice) / t.entryPrice) * 10000;
-    if (peakReturnBps >= TRAIL_ACTIVATE_BPS) {
-      const dropFromPeakBps = ((t.peakPrice - close) / t.peakPrice) * 10000;
-      if (dropFromPeakBps >= TRAIL_DIST_BPS) return true;
-    }
+function getTargetCoreBps(t: SymbolTracker, close: number): bigint {
+  if (t.fast.value === null) return 0n;
+  if (t.slow.value === null) {
+    return close >= t.fast.value * 0.995 ? CORE_BASE_BPS : 0n;
   }
-
-  if (t.fast.value !== null && t.med.value !== null) {
-    if (t.fast.value < t.med.value && close < t.med.value) {
-      return true;
-    }
+  const trendBps = ((t.fast.value - t.slow.value) / t.slow.value) * 10000;
+  if (trendBps <= BEAR_EXIT_BPS && close < t.slow.value) {
+    return 0n;
   }
-
-  return false;
-}
-
-function entryScore(t: SymbolTracker, close: number): number | null {
-  if (t.cooldown > 0) return null;
-  if (t.fast.value === null || t.med.value === null || t.slow.value === null || t.prevFast === null) {
-    return null;
+  if (trendBps >= 15 && close > t.fast.value) {
+    return CORE_BULL_BPS;
   }
-  if (t.atr === null || close <= 0) return null;
-
-  const er = computeEfficiencyRatio(t.closes);
-  if (er === null || er < MIN_ER) return null;
-
-  const atrBps = (t.atr / close) * 10000;
-  if (atrBps < MIN_ATR_BPS || atrBps > MAX_ATR_BPS) return null;
-
-  const aligned = t.fast.value > t.med.value && t.med.value > t.slow.value;
-  const rising = t.fast.value > t.prevFast && close > t.fast.value;
-  if (!aligned || !rising) return null;
-
-  const spread = (t.fast.value - t.slow.value) / t.slow.value;
-  return er * spread;
+  return CORE_BASE_BPS;
 }
 
 await runBars({
@@ -200,16 +134,14 @@ await runBars({
     for (const fill of batch.fills) {
       const t = getTracker(fill.symbol);
       if (fill.side === 'buy' && fill.status === 'filled') {
-        t.entryPrice = Number(fill.price);
-        t.peakPrice = t.entryPrice;
-        t.pendingSell = false;
-      } else if (fill.side === 'sell') {
-        t.pendingSell = false;
-        if (fill.status === 'filled') {
-          t.entryPrice = null;
-          t.peakPrice = null;
-          t.cooldown = COOLDOWN_BARS;
+        if (t.entryPrice === null) {
+          t.entryPrice = Number(fill.price);
         }
+      } else if (fill.side === 'sell' && fill.status === 'filled') {
+        if (!state.positions.has(fill.symbol)) {
+          t.entryPrice = null;
+        }
+        t.cooldown = COOLDOWN_BARS;
       }
     }
 
@@ -219,58 +151,120 @@ await runBars({
       updatedSymbols.add(bar.symbol);
     }
 
-    if (state.warmingUp) return [];
+    if (state.warmingUp) {
+      for (const bar of batch.bars) {
+        getTracker(bar.symbol).prevClose = Number(bar.c);
+      }
+      return [];
+    }
 
     const { caps, fees } = state.hello;
     const minNotional = BigInt(fees.min_notional_quote_units);
     const sells: SellInput[] = [];
-    const candidates: Array<{ symbol: string; score: number }> = [];
+    const buyCandidates: Array<{ symbol: string; slice: bigint; priority: number }> = [];
 
     for (const { symbol } of state.hello.symbols) {
       if (!updatedSymbols.has(symbol)) continue;
       const t = getTracker(symbol);
       const closeBig = state.close(symbol);
-      if (closeBig === null) continue;
+      if (closeBig === null || closeBig <= 0n) continue;
       const close = Number(closeBig);
 
       const held = state.positions.get(symbol);
-      if (held !== undefined) {
+      const posValue = held !== undefined ? state.value(symbol, held.qty) : 0n;
+      const currentWeightBps = state.equity > 0n ? (posValue * BPS) / state.equity : 0n;
+      const targetCoreBps = getTargetCoreBps(t, close);
+
+      if (held !== undefined && held.qty > 0n) {
         if (t.entryPrice === null) {
           const symMeta = state.symbols.get(symbol);
-          if (symMeta !== undefined && held.qty > 0n) {
+          if (symMeta !== undefined) {
             const scaleFactor = 10n ** BigInt(symMeta.qty_scale + symMeta.price_scale - state.hello.capital.quote_scale);
             t.entryPrice = Number((held.cost * scaleFactor) / held.qty);
-            t.peakPrice = close > t.entryPrice ? close : t.entryPrice;
           }
         }
-        if (shouldExit(t, close)) {
+
+        const returnBps = t.entryPrice !== null ? ((close - t.entryPrice) / t.entryPrice) * 10000 : 0;
+        if (targetCoreBps === 0n || returnBps <= HARD_STOP_BPS) {
           sells.push({
             side: 'sell',
             symbol,
             qty: held.qty,
             max_slippage_bps: MAX_SLIPPAGE_BPS,
           });
-          t.pendingSell = true;
+          t.prevClose = close;
+          continue;
         }
-      } else {
-        const score = entryScore(t, close);
-        if (score !== null) {
-          candidates.push({ symbol, score });
+
+        // Tactical trim if overweight above core target and price extended above fast EMA
+        if (
+          t.fast.value !== null &&
+          currentWeightBps >= targetCoreBps + TACTICAL_SLICE_BPS / 2n &&
+          posValue > 0n
+        ) {
+          const premBps = ((close - t.fast.value) / t.fast.value) * 10000;
+          if (premBps >= TACTICAL_EXIT_PREM_BPS) {
+            const trimValue = (TACTICAL_SLICE_BPS * state.equity) / BPS;
+            let trimQty = (held.qty * trimValue) / posValue;
+            if (trimQty > held.qty) trimQty = held.qty;
+            const trimNotional = state.value(symbol, trimQty);
+            if (trimQty > 0n && trimNotional >= minNotional) {
+              sells.push({
+                side: 'sell',
+                symbol,
+                qty: trimQty,
+                max_slippage_bps: MAX_SLIPPAGE_BPS,
+              });
+              t.prevClose = close;
+              continue;
+            }
+          }
         }
       }
+
+      // Buy logic: core build-up or tactical dip buy
+      if (t.cooldown === 0 && targetCoreBps > 0n && currentWeightBps < MAX_WEIGHT_SAFETY_BPS) {
+        if (currentWeightBps + 400n <= targetCoreBps && t.fast.value !== null && close <= t.fast.value * 1.002) {
+          const desired = ((targetCoreBps - currentWeightBps) * state.equity) / BPS;
+          if (desired >= minNotional) {
+            buyCandidates.push({ symbol, slice: desired, priority: 2 });
+          }
+        } else if (
+          t.fast.value !== null &&
+          t.prevClose !== null &&
+          t.diffs.length >= STD_WINDOW &&
+          close >= t.prevClose
+        ) {
+          const discBps = ((t.fast.value - close) / t.fast.value) * 10000;
+          const std = computeStd(t.diffs);
+          if (std > 0 && discBps >= TACTICAL_MIN_DISC_BPS) {
+            const z = (close - t.fast.value) / std;
+            if (z <= TACTICAL_ENTRY_Z) {
+              const desired = (TACTICAL_SLICE_BPS * state.equity) / BPS;
+              if (desired >= minNotional) {
+                buyCandidates.push({ symbol, slice: desired, priority: 1 - z });
+              }
+            }
+          }
+        }
+      }
+
+      t.prevClose = close;
     }
 
-    candidates.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.symbol < b.symbol ? -1 : 1));
+    buyCandidates.sort((a, b) => (b.priority !== a.priority ? b.priority - a.priority : a.symbol < b.symbol ? -1 : 1));
 
     const orders: Array<SellInput | BuyInput> = sells.slice(0, caps.max_orders_per_bar);
-    let room = caps.max_open_positions - state.positions.size;
+    let openCount = state.positions.size;
     let cash = state.cash;
-    const targetSlice = (TARGET_WEIGHT_BPS * state.equity) / BPS;
 
-    for (const cand of candidates) {
-      if (room <= 0 || orders.length >= caps.max_orders_per_bar) break;
+    for (const cand of buyCandidates) {
+      if (orders.length >= caps.max_orders_per_bar) break;
+      const alreadyHeld = state.positions.has(cand.symbol);
+      if (!alreadyHeld && openCount >= caps.max_open_positions) continue;
+
       const weightRoom = state.weightRoom(cand.symbol);
-      let slice = targetSlice < weightRoom ? targetSlice : weightRoom;
+      let slice = cand.slice < weightRoom ? cand.slice : weightRoom;
       if (cash < slice) slice = cash;
       if (slice < minNotional) continue;
 
@@ -284,7 +278,7 @@ await runBars({
         max_slippage_bps: MAX_SLIPPAGE_BPS,
       });
       cash -= slice;
-      room -= 1;
+      if (!alreadyHeld) openCount += 1;
     }
 
     return orders;
